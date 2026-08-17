@@ -37,12 +37,36 @@ effect being measured. The report now separates them and leads with disk reads.
 
 | Query | Baseline | Tuned | Speedup | Disk reads | Δ I/O |
 |---|---:|---:|---:|---|---:|
-| `q1_department_load` | 83.8 ms | 3.4 ms | **24.3×** | 6,843 → 0 | −100% |
-| `emergency_encounters_by_org` | 62.4 ms | 3.4 ms | **18.5×** | 6,655 → 0 | −100% |
-| `billing_pivot` | 12,790.9 ms | 4,281.3 ms | **3.0×** | 135,184 → 45,668 | −66% |
-| `patient_ledger_lookup` | 2,499.8 ms | 1,230.7 ms | **2.0×** | 269,707 → 0 | −100% |
-| `q5_readmission_window` | 83.2 ms | 76.9 ms | 1.1× | 7,031 → 10,695 | **+52%** |
-| `ed_local_hour_rollup` | 78.1 ms | 82.1 ms | 1.0× | 0 → 0 | — |
+| `patient_ledger_lookup` | 646.1 ms | 16.3 ms | **39.5×** | 134,902 → 0 | −100% |
+| `emergency_encounters_by_org` | 67.8 ms | 3.2 ms | **21.3×** | 10,063 → 0 | −100% |
+| `q1_department_load` | 70.1 ms | 5.4 ms | **13.0×** | 10,251 → 0 | −100% |
+| `billing_pivot` | 14,569.1 ms | 4,113.4 ms | **3.5×** | 135,184 → 45,668 | −66% |
+| `q5_readmission_window` | 90.8 ms | 84.4 ms | 1.1× | 10,439 → 8,679 | −17% |
+| `ed_local_hour_rollup` | 75.4 ms | 84.1 ms | 0.9× | 0 → 0 | — |
+
+Wall-clock figures move a few percent between runs; the ranking and the disk-read
+column are stable. `ed_local_hour_rollup` runs entirely from cache in both
+phases, so its sub-1× "speedup" is measurement noise, not a regression.
+
+### A benchmark bug worth admitting
+
+`patient_ledger_lookup` originally reported **2.0×**. That number was wrong, and
+the cause was my own benchmark:
+
+```sql
+WHERE t.patient_id = (SELECT patient_id FROM stg.claim_transactions
+                       GROUP BY patient_id ORDER BY count(*) DESC LIMIT 1)
+```
+
+That subquery is a full aggregate over all 5.5M rows and it runs in **both**
+phases. No index on `patient_id` can help it, so it dominated the timing and
+buried the effect being measured. Resolving the target patient once into
+`ref.benchmark_params` and inlining the literal gives the real figure: **39.5×**,
+646 ms → 16 ms, disk reads to zero.
+
+Storing the id rather than re-selecting it in the tuned phase also guarantees
+both phases hit the same patient — a tie in row counts could otherwise swap the
+target silently between runs.
 
 ### What worked
 
@@ -78,10 +102,16 @@ means random I/O across the whole heap plus the index pages on top — strictly
 worse than a sequential scan and a sort. An index helps you *skip* rows. This
 query skips nothing.
 
-**Disk reads actually got 52% worse** (7,031 → 10,695) with the indexes in
-place. Nothing about the query changed; the new indexes consumed shared buffers
-and evicted `stg.encounters` pages that had previously been cached. Indexes are
-not free even for queries that ignore them.
+**A retracted claim.** An earlier version of this document reported that disk
+reads got *52% worse* here (7,031 → 10,695) and explained it as the new indexes
+evicting `stg.encounters` pages from shared buffers. That was a plausible story
+about an unstable measurement. On a clean re-run from dropped indexes the same
+comparison came out at **−17%** (10,439 → 8,679). The effect was cache state
+between runs, not a property of the indexes, and it should not have been written
+up as a finding on a single observation.
+
+What *is* reproducible across runs: zero speedup, and `idx_scan = 0` on the
+index built for this query.
 
 ### 2. The partial index lost to the composite index
 
@@ -130,16 +160,83 @@ Scan counts cover only the six benchmark queries. An index at zero here may
 still serve the Q3/Q5 analysis scripts, which aren't part of the capture —
 "unused in this benchmark" is not the same claim as "useless".
 
+---
+
+## BRIN: 332× smaller, and still the wrong answer
+
+[`33_brin_experiment.sql`](../sql/33_brin_experiment.sql) tests BRIN against
+B-tree on `stg.encounters.start_ts`. A B-tree stores one entry per row; a BRIN
+stores a min/max summary per 128-page block range, which makes it dramatically
+smaller — but it only works if the column is **physically correlated with disk
+order**, so that whole block ranges can be excluded.
+
+The script measures that correlation *before* building anything:
+
+| Column | Correlation | Verdict |
+|---|---:|---|
+| `patient_id` | 0.0459 | poor — BRIN will not help |
+| `stop_ts` | 0.0440 | poor — BRIN will not help |
+| `start_ts` | **0.0440** | **poor — BRIN will not help** |
+
+0.044 is essentially random ordering. The reason is structural: the table was
+loaded from six Synthea runs appended in sequence, and Synthea generates one
+patient at a time with a complete lifetime history. So consecutive rows on disk
+span decades, and every block range's min/max covers nearly the entire date
+range. Nothing can be skipped.
+
+The size advantage is real and enormous:
+
+| | Size |
+|---|---:|
+| B-tree on `start_ts` | 7,984 kB |
+| **BRIN on `start_ts`** | **24 kB** |
+| Table, for scale | 84 MB |
+
+**332× smaller.** And on a one-year range scan it loses to *everything*:
+
+| Path | Time | Plan |
+|---|---:|---|
+| **B-tree** | **2.8 ms** | Index Only Scan |
+| Seq scan, no index | 63.2 ms | Seq Scan |
+| **BRIN** | **80.8 ms** | Bitmap Index Scan → Bitmap Heap Scan |
+
+BRIN is slower than having **no index at all** — it pays for the index lookup and
+then still visits nearly every heap page, because it excluded almost nothing.
+
+The lesson isn't "BRIN is bad". It's that `pg_stats.correlation` answers the
+question for free, before any index is built, and a 332× size advantage is worth
+exactly nothing without it. BRIN would be the right call on an append-only table
+whose timestamps march forward with disk order — which is what a real hospital's
+encounter table looks like, and what this synthetic one does not.
+
+Both experiment indexes are dropped at the end of the script. It's an
+experiment, not schema.
+
+---
+
 ## What I'd do next
 
-- **Drop `ix_enc_start_patient_WRONGORDER`** once the comparison has been read.
-  It exists to be looked at, not kept.
+Three items previously listed here are now done and folded into the sections
+above: the `patient_ledger_lookup` benchmark is fixed (2.0× → 39.5×), the BRIN
+question is answered, and `ix_enc_start_patient_WRONGORDER` is dropped
+automatically at the end of [`32_explain_after.sql`](../sql/32_explain_after.sql)
+once its zero-scan result has been reported. `31_indexes_tuned.sql` recreates it,
+so a fresh run of the full sequence still demonstrates it.
+
+Remaining:
+
 - **Reconsider `ix_enc_patient_start`.** Useless for the full-table window scan,
   but it would matter for a per-patient lookup — a patient timeline screen. The
-  benchmark doesn't contain that query; a real workload would.
-- **Fix the `patient_ledger_lookup` benchmark.** It embeds
-  `(SELECT patient_id … GROUP BY … ORDER BY count(*) DESC LIMIT 1)`, so a full
-  aggregate over 5.5M rows dominates the measurement and understates what the
-  index does for the lookup itself. The 2.0× is a floor, not the real figure.
-- **Consider BRIN on `start_ts`.** Encounters are broadly time-ordered on disk;
-  BRIN would be a fraction of the B-tree's size for range scans.
+  benchmark doesn't contain that query; a real workload would. Keeping it is a
+  bet on a workload that isn't measured here, which is worth being explicit
+  about rather than quietly leaving in.
+- **Reconsider `ix_enc_emergency_partial`** for the same reason in reverse: it
+  lost to the composite index on the one query that could use it, so on current
+  evidence it is 808 kB of pure write cost.
+- **Revisit BRIN if the load order changes.** Loading encounters sorted by
+  `start_ts` would raise the correlation from 0.044 toward 1.0 and flip the
+  result entirely. That is a property of the ETL, not of the data.
+- **Extended statistics on `(encounter_class, organization_id)`.** The estimate
+  accuracy report at the end of `32` is where to look first if any plan starts
+  misbehaving — a bad row estimate is a different problem from a missing index
+  and adding indexes will not fix it.

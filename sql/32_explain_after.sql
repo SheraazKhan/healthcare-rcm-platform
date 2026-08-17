@@ -47,15 +47,13 @@ SELECT ref.capture_plan('billing_pivot', 'tuned', $q$
      GROUP BY t.claim_id
 $q$);
 
-SELECT ref.capture_plan('patient_ledger_lookup', 'tuned', $q$
-    SELECT t.claim_id, t.txn_type, t.amount, t.payments
-      FROM stg.claim_transactions t
-     WHERE t.patient_id = (SELECT patient_id
-                             FROM stg.claim_transactions
-                            GROUP BY patient_id
-                            ORDER BY count(*) DESC
-                            LIMIT 1)
-$q$);
+-- Same frozen patient as the baseline, read from ref.benchmark_params
+-- rather than re-selected. See the long note in 30_explain_baseline.sql.
+SELECT ref.capture_plan('patient_ledger_lookup', 'tuned',
+    'SELECT t.claim_id, t.txn_type, t.amount, t.payments
+       FROM stg.claim_transactions t
+      WHERE t.patient_id = ''' || (SELECT patient_id FROM ref.benchmark_params)
+    || '''::uuid');
 
 SELECT ref.capture_plan('ed_local_hour_rollup', 'tuned', $q$
     SELECT o.state_code,
@@ -191,3 +189,27 @@ SELECT
   FROM mart.plan_capture
  WHERE phase = 'tuned'
  ORDER BY misestimate_factor DESC NULLS LAST;
+
+
+-- ---------------------------------------------------------------------
+-- Cleanup: retire the deliberately-wrong control index.
+--
+-- ix_enc_start_patient_WRONGORDER exists to be measured, not kept. Its
+-- zero-scan result is recorded in the report above and written up in
+-- docs/index_tuning.md, so its job is done. Leaving it in place would
+-- cost write throughput and 14 MB to prove a point that is already
+-- proven -- which is precisely the anti-pattern the writeup argues
+-- against. Practising what the document preaches.
+--
+-- 31_indexes_tuned.sql recreates it, so the demonstration still works on
+-- a fresh run of the full sequence.
+-- ---------------------------------------------------------------------
+\echo ''
+\echo '=== retiring the control index ==='
+SELECT 'ix_enc_start_patient_WRONGORDER' AS dropping,
+       idx_scan                          AS scans_recorded,
+       pg_size_pretty(pg_relation_size(indexrelid)) AS reclaimed
+  FROM pg_stat_user_indexes
+ WHERE indexrelname = 'ix_enc_start_patient_wrongorder';
+
+DROP INDEX IF EXISTS stg.ix_enc_start_patient_WRONGORDER;

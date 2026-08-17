@@ -99,6 +99,13 @@ And the performance work, which must run in this order:
 psql -U postgres -d healthcare_rcm -f sql/30_explain_baseline.sql -f sql/31_indexes_tuned.sql -f sql/32_explain_after.sql
 ```
 
+The BRIN experiment is standalone — it builds and drops its own indexes, so it
+can run at any point without disturbing the baseline above:
+
+```bash
+psql -U postgres -d healthcare_rcm -f sql/33_brin_experiment.sql
+```
+
 Generation uses fixed seeds, and the ED derivation draws from
 `md5(encounter_id || salt)` rather than `random()`, so the whole pipeline is
 reproducible byte for byte.
@@ -173,7 +180,16 @@ right-skewed and the mean lands somewhere no actual patient sat.
 **`EXPLAIN ANALYZE` index design** — [`30_`](sql/30_explain_baseline.sql) captures
 baseline plans into a table, [`31_`](sql/31_indexes_tuned.sql) adds indexes
 designed from those specific plans, [`32_`](sql/32_explain_after.sql) re-captures
-and diffs them in SQL. Includes one deliberately wrong-column-order index as a
+and diffs them in SQL. Best results: **39.5×** on a patient-ledger lookup,
+**21.3×** and **13.0×** on rollups, **3.5×** on the 5.5M-row pivot via a true
+index-only scan (`Heap Fetches: 0`).
+
+The [writeup](docs/index_tuning.md) leads with the failures, which are the more
+useful half: an index the planner **refused to use**, an elegant 808 kB partial
+index that **lost to the composite**, a BRIN index **332× smaller** that was
+*slower than no index at all*, a benchmark bug of mine that understated a 39.5×
+result as 2.0×, and a finding I **retracted** after it failed to reproduce.
+Includes one deliberately wrong-column-order index as a
 control, to show the planner refusing to use it.
 
 ---

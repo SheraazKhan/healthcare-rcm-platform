@@ -146,15 +146,44 @@ $q$);
 -- Narrow lookup: one patient's whole billing history. The shape a
 -- patient-account screen issues thousands of times a day, where a seq
 -- scan over 5.5M rows is catastrophic and an index is transformative.
-SELECT ref.capture_plan('patient_ledger_lookup', 'baseline', $q$
-    SELECT t.claim_id, t.txn_type, t.amount, t.payments
-      FROM stg.claim_transactions t
-     WHERE t.patient_id = (SELECT patient_id
-                             FROM stg.claim_transactions
-                            GROUP BY patient_id
-                            ORDER BY count(*) DESC
-                            LIMIT 1)
-$q$);
+--
+-- THE PATIENT ID IS RESOLVED ONCE, HERE, AND FROZEN.
+--
+-- The first version of this benchmark embedded the selection inline:
+--
+--     WHERE t.patient_id = (SELECT patient_id FROM stg.claim_transactions
+--                            GROUP BY patient_id ORDER BY count(*) DESC LIMIT 1)
+--
+-- That subquery is a full aggregate over all 5.5M rows, and it runs in
+-- both phases. It dominated the measurement completely: the reported
+-- 2.0x was mostly the cost of the subquery, which no index on
+-- patient_id can help, and it understated what the index does for the
+-- lookup itself.
+--
+-- Resolving it into a stored literal makes the timed statement contain
+-- only the thing being measured. Storing it in a table (rather than
+-- re-selecting it in 32) also guarantees both phases hit the SAME
+-- patient -- otherwise a tie in the row counts could silently swap the
+-- target between runs and make the comparison meaningless.
+DROP TABLE IF EXISTS ref.benchmark_params;
+
+CREATE TABLE ref.benchmark_params AS
+SELECT patient_id,
+       count(*) AS ledger_rows
+  FROM stg.claim_transactions
+ GROUP BY patient_id
+ ORDER BY count(*) DESC
+ LIMIT 1;
+
+\echo ''
+\echo '=== benchmark target patient (frozen for both phases) ==='
+SELECT patient_id, ledger_rows FROM ref.benchmark_params;
+
+SELECT ref.capture_plan('patient_ledger_lookup', 'baseline',
+    'SELECT t.claim_id, t.txn_type, t.amount, t.payments
+       FROM stg.claim_transactions t
+      WHERE t.patient_id = ''' || (SELECT patient_id FROM ref.benchmark_params)
+    || '''::uuid');
 
 -- ED flow with the time-zone join and local-hour bucketing.
 SELECT ref.capture_plan('ed_local_hour_rollup', 'baseline', $q$
