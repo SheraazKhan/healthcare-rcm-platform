@@ -37,16 +37,23 @@ effect being measured. The report now separates them and leads with disk reads.
 
 | Query | Baseline | Tuned | Speedup | Disk reads | Δ I/O |
 |---|---:|---:|---:|---|---:|
-| `patient_ledger_lookup` | 646.1 ms | 16.3 ms | **39.5×** | 134,902 → 0 | −100% |
-| `emergency_encounters_by_org` | 67.8 ms | 3.2 ms | **21.3×** | 10,063 → 0 | −100% |
-| `q1_department_load` | 70.1 ms | 5.4 ms | **13.0×** | 10,251 → 0 | −100% |
-| `billing_pivot` | 14,569.1 ms | 4,113.4 ms | **3.5×** | 135,184 → 45,668 | −66% |
-| `q5_readmission_window` | 90.8 ms | 84.4 ms | 1.1× | 10,439 → 8,679 | −17% |
-| `ed_local_hour_rollup` | 75.4 ms | 84.1 ms | 0.9× | 0 → 0 | — |
+| `patient_ledger_lookup` | 646.1 ms | 14.8 ms | **43.6×** | 134,902 → 0 | −100% |
+| `emergency_encounters_by_org` | 63.3 ms | 2.6 ms | **24.6×** | 9,593 → 0 | −100% |
+| `q1_department_load` | 62.4 ms | 3.5 ms | **17.7×** | 9,781 → 0 | −100% |
+| `billing_pivot` | 12,641.4 ms | 4,282.4 ms | **3.0×** | 135,184 → 45,668 | −66% |
+| `q5_readmission_window` | 82.7 ms | 84.2 ms | 1.0× | 9,969 → 8,303 | −17% |
+| `ed_local_hour_rollup` | 80.1 ms | 79.3 ms | 1.0× | 0 → 0 | — |
 
-Wall-clock figures move a few percent between runs; the ranking and the disk-read
-column are stable. `ed_local_hour_rollup` runs entirely from cache in both
-phases, so its sub-1× "speedup" is measurement noise, not a regression.
+Wall-clock figures move between runs — the rollups have ranged from 13× to 25×
+across repeats — so treat the *magnitude* as approximate and the **ranking and
+the disk-read column** as the stable results. `ed_local_hour_rollup` runs
+entirely from cache in both phases, which is why it cannot move.
+
+**A measurement trap worth naming.** Re-running `30_explain_baseline.sql` without
+first dropping the tuning indexes captures a "baseline" that already has them,
+and every speedup comes out at exactly 1.0×. That happened once here and the
+numbers looked plausible enough to publish. The sequence must always be
+**drop indexes → 30 → 31 → 32**.
 
 ### A benchmark bug worth admitting
 

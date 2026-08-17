@@ -124,6 +124,16 @@ thing.
 
 ### What the model does *not* claim
 
+- **Total ED length of stay carries almost no signal.** Synthea gives 14,127 of
+  ~27,000 emergency encounters a duration of exactly 60 minutes and another
+  4,051 exactly 15 minutes. Because every derived milestone is a *fraction* of
+  that window, median LOS comes out identical across all five acuity levels —
+  that is a property of the source, not a finding, and any LOS comparison
+  between cohorts here is meaningless.
+- **The door-to-provider gradient by acuity is the model, not evidence.** ESI 1
+  reaching a provider at a 2.6 min median and ESI 5 at 25.1 is exactly what the
+  urgency factor in the derivation was written to produce. It demonstrates that
+  the simulation behaves as specified; it is not a measurement of anything.
 - Delay magnitudes are not calibrated against any real ED. Relative patterns
   (sicker patients seen sooner, crowded hours slower, admitted patients boarding)
   are modelled; absolute minutes are not meaningful.
